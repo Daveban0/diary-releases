@@ -57,8 +57,9 @@ jobs:
           if ((Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:SETUP_SHA) { throw 'Setup SHA256 mismatch.' }
           Write-Host "PASS exact private draft setup SHA256 ($env:QA_ARCH)."
       - name: Native installer, launch, navigation, upgrade and removal (disposable runner)
-        shell: powershell
+        shell: pwsh
         run: |
+          $qaScript = @'
           $Setup = Join-Path $env:RUNNER_TEMP $env:ASSET_NAME
           $ExpectedSha256 = $env:SETUP_SHA
           $Architecture = $env:QA_ARCH
@@ -209,3 +210,9 @@ jobs:
           Invoke-Wizard $uninstallPath 'uninstall'
           if ((Test-Path $appPath) -or (Test-Path $reg) -or (Get-Content -Raw -LiteralPath $sentinel).Trim() -ne 'test fixture only') { throw 'Uninstall did not preserve data or remove program registration.' }
           Write-Host "PASS native $Architecture install, launch, update-over and uninstall with local data preserved."
+          '@
+          $qaPath = Join-Path $env:RUNNER_TEMP 'diary-native-qa.ps1'
+          Set-Content -LiteralPath $qaPath -Value $qaScript -Encoding utf8BOM
+          $windowsPS = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+          & $windowsPS -NoProfile -NonInteractive -File $qaPath
+          if ($LASTEXITCODE -ne 0) { throw "Windows native QA failed with exit code $LASTEXITCODE." }
