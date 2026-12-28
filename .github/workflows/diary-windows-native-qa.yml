@@ -1,0 +1,211 @@
+name: Native Diary Windows beta QA (temporary)
+on:
+  push:
+    branches:
+      - qa/windows-beta-0.1.0-b1-20261228
+    paths:
+      - .github/workflows/diary-windows-native-qa.yml
+permissions:
+  contents: read
+jobs:
+  native:
+    name: Native Windows QA (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    permissions:
+      contents: write # Required to read the private draft asset; no source or release writes.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-latest
+            asset: "959935384"
+            filename: Diary-0.1.0-beta.1-Windows-x64-Setup.exe
+            setup_sha: "c1da3e55f4d0e793ca7ac01ebc97fcc131ad87200a7e949538d8d3772ac63d81"
+            app_exe_sha: "6c5e608d5ad6aabc47d95d1ff1769187f511c8d25a3c825ea8c06f47a2063391"
+          - arch: arm64
+            runner: windows-11-arm
+            asset: "959935422"
+            filename: Diary-0.1.0-beta.1-Windows-arm64-Setup.exe
+            setup_sha: "3a4e19d3f33529c2c3f61bdda9303dd274a0163df0cb4f83bfb11158688c9894"
+            app_exe_sha: "6470644b196de6d93fd2e34bbad48d99cb67852eae5567d082436c624d281c9c"
+    env:
+      QA_ARCH: ${{ matrix.arch }}
+      ASSET_NAME: ${{ matrix.filename }}
+      SETUP_SHA: ${{ matrix.setup_sha }}
+      APP_EXE_SHA: ${{ matrix.app_exe_sha }}
+    steps:
+      - name: Download exact private draft installer and verify SHA256
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET_ID: ${{ matrix.asset }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_REPOSITORY -ne 'Daveban0/diary-releases' -or $env:RUNNER_OS -ne 'Windows') { throw 'Unexpected repository or runner.' }
+          $uri = "https://api.github.com/repos/Daveban0/diary-releases/releases/assets/$env:ASSET_ID"
+          $dest = Join-Path $env:RUNNER_TEMP $env:ASSET_NAME
+          $headers = @{'Authorization'='Bearer '+$env:GH_TOKEN;'Accept'='application/octet-stream';'X-GitHub-Api-Version'='2022-11-28'}
+          try {
+              Invoke-WebRequest -Uri $uri -Headers $headers -OutFile $dest -MaximumRedirection 5 -TimeoutSec 180 -ErrorAction Stop
+          } catch {
+              throw 'Private draft asset download failed (credentials and signed URLs not logged).'
+          } finally {
+              Remove-Item Env:GH_TOKEN -ErrorAction SilentlyContinue
+          }
+          if ((Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:SETUP_SHA) { throw 'Setup SHA256 mismatch.' }
+          Write-Host "PASS exact private draft setup SHA256 ($env:QA_ARCH)."
+      - name: Native installer, launch, navigation, upgrade and removal (disposable runner)
+        shell: powershell
+        run: |
+          $Setup = Join-Path $env:RUNNER_TEMP $env:ASSET_NAME
+          $ExpectedSha256 = $env:SETUP_SHA
+          $Architecture = $env:QA_ARCH
+          $ExpectedExeSha256 = $env:APP_EXE_SHA
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_OS -ne 'Windows') { throw 'Disposable GitHub Windows runner required.' }
+          $cpuArchitecture = @(Get-CimInstance Win32_Processor | Select-Object -ExpandProperty Architecture)
+          $expectedArchitecture = if ($Architecture -eq 'x64') { 9 } else { 12 }
+          if ($cpuArchitecture.Count -eq 0 -or @($cpuArchitecture | Where-Object { $_ -ne $expectedArchitecture }).Count -ne 0) { throw 'Wrong native runner architecture.' }
+          Write-Host "Native Windows CPU architecture verified: $Architecture"
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $Setup).Hash.ToLowerInvariant() -ne $ExpectedSha256.ToLowerInvariant()) { throw 'Installer SHA256 mismatch.' }
+
+          $installRoot = Join-Path $env:LOCALAPPDATA 'Programs\DiaryDesktop'
+          $dataRoot = Join-Path $env:LOCALAPPDATA 'DiaryDesktop'
+          $appPath = Join-Path $installRoot 'app\Diary.exe'
+          $uninstallPath = Join-Path $installRoot 'Uninstall.exe'
+          $reg = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\DiaryDesktop'
+          if ((Test-Path $installRoot) -or (Test-Path $dataRoot) -or (Test-Path $reg)) { throw 'Machine is not clean; no changes made.' }
+          Add-Type -AssemblyName UIAutomationClient
+          Add-Type -AssemblyName UIAutomationTypes
+          $ct = [System.Windows.Automation.ControlType]
+          $scope = [System.Windows.Automation.TreeScope]
+          $ae = [System.Windows.Automation.AutomationElement]
+          $buttonCondition = [System.Windows.Automation.OrCondition]::new(
+              [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::Button),
+              [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::TabItem)
+          )
+          $textCondition = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::Text)
+          $invoke = [System.Windows.Automation.InvokePattern]::Pattern
+
+          function Wait-For([scriptblock]$Predicate,[int]$Seconds,[string]$Label) {
+              $until=[DateTime]::UtcNow.AddSeconds($Seconds)
+              do {
+                  try { if (& $Predicate) { return } } catch [System.Windows.Automation.ElementNotAvailableException] {}
+                  Start-Sleep -Milliseconds 350
+              } while ([DateTime]::UtcNow -lt $until)
+              throw "Timed out: $Label"
+          }
+          function Get-DiaryWindows {
+              @([System.Windows.Automation.AutomationElement]::RootElement.FindAll([System.Windows.Automation.TreeScope]::Children,[System.Windows.Automation.Condition]::TrueCondition) |
+                Where-Object { $_.Current.Name -match '^Дневник(?:\s|$)' -or $_.Current.Name -match '^(?:Установка|Удаление)\s+Дневник(?:а)?(?:\s|$)' })
+          }
+          function Invoke-KnownButton($Window,[string]$Match) {
+              $candidates=@($Window.FindAll([System.Windows.Automation.TreeScope]::Descendants,$buttonCondition) | Where-Object { $_.Current.IsEnabled -and -not $_.Current.IsOffscreen -and $_.Current.Name -match $Match })
+              if ($candidates.Count -ne 1) { return $false }
+              $target=$candidates[0]
+              $controlName=$target.Current.Name
+              $pattern=$null
+              if ($target.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern,[ref]$pattern)) {
+                  $pattern.Invoke()
+              } elseif ($target.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern,[ref]$pattern)) {
+                  $pattern.Select()
+              } else {
+                  return $false
+              }
+              Write-Host "UI invoked: $controlName"
+              return $true
+          }
+          function Invoke-Wizard([string]$Path,[string]$Mode) {
+              Write-Host "Starting native $Mode wizard."
+              $proc=Start-Process -FilePath $Path -PassThru
+              $until=[DateTime]::UtcNow.AddMinutes(5)
+              $seenWindow=$false; $last=0; $step=0
+              do {
+                  $wins=@(Get-DiaryWindows)
+                  if ($wins.Count) {$seenWindow=$true}
+                  if ($step -lt 25 -and ([DateTime]::UtcNow.Ticks-$last) -gt [TimeSpan]::TicksPerSecond) {
+                      foreach ($w in $wins) {
+                          $t=@($w.FindAll([System.Windows.Automation.TreeScope]::Descendants,$textCondition)|ForEach-Object{$_.Current.Name}) -join ' '
+                          if ($Mode -eq 'upgrade' -and $t -match 'Дневник уже установлен.*Закройте') {
+                              if (Invoke-KnownButton $w '^(Да|Yes)$') {$last=[DateTime]::UtcNow.Ticks; $step++;break}
+                          }
+                          if (Invoke-KnownButton $w '^(Далее(?:\s*>+)?|Next(?:\s*>+)?)$') {$last=[DateTime]::UtcNow.Ticks;$step++;break}
+                          if ($Mode -ne 'uninstall' -and (Invoke-KnownButton $w '^(Установить|Install)$')) {$last=[DateTime]::UtcNow.Ticks;$step++;break}
+                          if ($Mode -eq 'uninstall' -and (Invoke-KnownButton $w '^(Удалить|Uninstall)$')) {$last=[DateTime]::UtcNow.Ticks;$step++;break}
+                          if (Invoke-KnownButton $w '^(Готово|Завершить|Finish|Закрыть|Close)$') {$last=[DateTime]::UtcNow.Ticks;$step++;break}
+                          if ($Mode -eq 'uninstall' -and $t -match 'Программа удалена.*данные сохранены') {
+                              if (Invoke-KnownButton $w '^(OK|ОК)$') {$last=[DateTime]::UtcNow.Ticks;$step++;break}
+                          }
+                      }
+                  }
+                  $proc.Refresh()
+                  if ($seenWindow -and $proc.HasExited -and @($wins).Count -eq 0) { break }
+                  Start-Sleep -Milliseconds 500
+              } while ([DateTime]::UtcNow -lt $until)
+              if (-not $seenWindow -or -not $proc.HasExited -or @((Get-DiaryWindows)).Count -ne 0) {
+                  foreach ($w in @(Get-DiaryWindows)) {
+                      Write-Host "QA diagnostic window: $($w.Current.Name)"
+                      $w.FindAll([System.Windows.Automation.TreeScope]::Descendants,$buttonCondition) | ForEach-Object { Write-Host "  control: $($_.Current.Name), enabled=$($_.Current.IsEnabled)" }
+                  }
+                  throw "Installer UI incomplete ($Mode)"
+              }
+              if ($proc.ExitCode -ne 0) { throw "Installer exit code $($proc.ExitCode) ($Mode)" }
+          }
+          function Check-Installed {
+              if (-not (Test-Path -LiteralPath $appPath -PathType Leaf) -or -not (Test-Path -LiteralPath $uninstallPath -PathType Leaf) -or -not (Test-Path $reg)) { throw 'Missing installed program or uninstall registration.' }
+              if ((Get-FileHash -LiteralPath $appPath -Algorithm SHA256).Hash.ToLowerInvariant() -ne $ExpectedExeSha256.ToLowerInvariant()) { throw 'Installed EXE changed.' }
+              $meta=Get-ItemProperty -LiteralPath $reg
+              if ($meta.DisplayVersion -ne '0.1.0-beta.1') { throw 'Unexpected installed version.' }
+              $manifest=Get-Content -Raw -LiteralPath (Join-Path $installRoot 'app\BUILD-MANIFEST.json')|ConvertFrom-Json
+              if ($manifest.platform -ne "win32-$Architecture" -or $manifest.fixture) { throw 'Incorrect installed architecture or fixture.' }
+              foreach ($entry in $manifest.assets.PSObject.Properties) {
+                  $name=[string]$entry.Name
+                  if ($name -match '(^|/)\.\.(/|$)' -or $name -match '^[\/]' -or $name -match ':') { throw 'Unexpected asset path.' }
+                  $p=Join-Path $installRoot ("app\resources\app\web\"+$name.Replace('/','\'))
+                  if ((Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant() -ne [string]$entry.Value) { throw "Asset integrity mismatch: $name" }
+              }
+              $shortcut=Join-Path ([Environment]::GetFolderPath('Programs')) 'Дневник\Дневник.lnk'
+              if (-not (Test-Path -LiteralPath $shortcut)) { throw 'Missing Start menu shortcut.' }
+              Write-Host 'PASS installed app, manifest assets, Start menu shortcut, uninstall registration.'
+          }
+          function Test-App {
+              # Ensure the app cannot inherit the draft-download GitHub credential.
+              Remove-Item Env:GH_TOKEN -ErrorAction SilentlyContinue
+              Remove-Item Env:GITHUB_TOKEN -ErrorAction SilentlyContinue
+              $p=Start-Process -FilePath $appPath -ArgumentList '--force-renderer-accessibility' -PassThru
+              $window=$null
+              Wait-For { $p.Refresh(); if ($p.HasExited) { throw 'App exited before displaying its window.' }; $p.MainWindowHandle -ne 0 } 60 'Electron main window'
+              $window=[System.Windows.Automation.AutomationElement]::FromHandle($p.MainWindowHandle)
+              if ($window.Current.Name -ne 'Дневник') { throw 'Unexpected native window title.' }
+              Wait-For { (Invoke-KnownButton $window '^Пропустить настройку$') -or @($window.FindAll([System.Windows.Automation.TreeScope]::Descendants,$buttonCondition)|Where-Object{ $_.Current.Name -match '^Стена$' }).Count -eq 1 } 45 'onboarding or main tabs'
+              $headings = [ordered]@{'Стена'='Расписание уроков';'ДЗ'='Домашка';'Рейтинг'='Рейтинг';'Оценки'='Оценки';'Учебники'='Учебники и ГДЗ';'Агенты'='Агент-помощник'}
+              foreach ($tab in $headings.Keys) {
+                  Wait-For { Invoke-KnownButton $window ('^'+[regex]::Escape($tab)+'$') } 15 "tab $tab"
+                  $heading = $headings[$tab]
+                  $nameCondition = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty,$heading)
+                  Wait-For {
+                      @($window.FindAll([System.Windows.Automation.TreeScope]::Descendants,$nameCondition) | Where-Object {
+                          -not $_.Current.IsOffscreen -and $_.Current.ControlType -notin @([System.Windows.Automation.ControlType]::Button,[System.Windows.Automation.ControlType]::TabItem,[System.Windows.Automation.ControlType]::Hyperlink)
+                      }).Count -gt 0
+                  } 15 "visible section $heading"
+                  $p.Refresh(); if ($p.HasExited) { throw "App crashed after $tab" }
+              }
+              if (-not $p.CloseMainWindow()) { throw 'Cannot close app normally.' }
+              if (-not $p.WaitForExit(30000)) { throw 'App did not exit normally.' }
+              Write-Host 'PASS real native Electron window, onboarding and six navigation controls.'
+          }
+          Invoke-Wizard $Setup 'install'
+          Check-Installed
+          Test-App
+          New-Item -ItemType Directory -Path $dataRoot -Force|Out-Null
+          $sentinel=Join-Path $dataRoot 'qa-do-not-delete.txt'
+          Set-Content -LiteralPath $sentinel -Value 'test fixture only' -Encoding UTF8
+          Invoke-Wizard $Setup 'upgrade'
+          Check-Installed
+          if ((Get-Content -Raw -LiteralPath $sentinel).Trim() -ne 'test fixture only') { throw 'Upgrade removed or changed local data.' }
+          Test-App
+          Invoke-Wizard $uninstallPath 'uninstall'
+          if ((Test-Path $appPath) -or (Test-Path $reg) -or (Get-Content -Raw -LiteralPath $sentinel).Trim() -ne 'test fixture only') { throw 'Uninstall did not preserve data or remove program registration.' }
+          Write-Host "PASS native $Architecture install, launch, update-over and uninstall with local data preserved."
