@@ -65,6 +65,7 @@ jobs:
           $Architecture = $env:QA_ARCH
           $ExpectedExeSha256 = $env:APP_EXE_SHA
           $ErrorActionPreference = 'Stop'
+          $script:QAIssues=New-Object 'System.Collections.Generic.List[string]'
           if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_OS -ne 'Windows') { throw 'Disposable GitHub Windows runner required.' }
           $cpuArchitecture = @(Get-CimInstance Win32_Processor | Select-Object -ExpandProperty Architecture)
           $expectedArchitecture = if ($Architecture -eq 'x64') { 9 } else { 12 }
@@ -184,33 +185,73 @@ jobs:
               }
               $shortcut=Join-Path ([Environment]::GetFolderPath('Programs')) 'Дневник\Дневник.lnk'
               if (-not (Test-Path -LiteralPath $shortcut)) { throw 'Missing Start menu shortcut.' }
-              $shortcutReader=New-Object -ComObject WScript.Shell
-              $rawTarget=[string]$shortcutReader.CreateShortcut($shortcut).TargetPath
-              Write-Host "Start menu target (raw): $rawTarget"
-              Write-Host "Expected installed target: $appPath"
-              $canonicalTarget=Canonical-ExistingPath $rawTarget
-              $canonicalExe=Canonical-ExistingPath $appPath
-              Write-Host "Start menu target (canonical): $canonicalTarget"
-              if (-not [string]::Equals($canonicalTarget,$canonicalExe,[StringComparison]::OrdinalIgnoreCase)) { throw 'Unexpected canonical Start menu shortcut target.' }
-              if ((Get-FileHash -LiteralPath $canonicalTarget -Algorithm SHA256).Hash.ToLowerInvariant() -ne $ExpectedExeSha256.ToLowerInvariant()) { throw 'Start menu shortcut target bytes are wrong.' }
+              # WScript on these runners returns an empty TargetPath for both generated
+              # shell links; inspect their actual format and prove the user entry point
+              # by launching the link, then validate the resulting process path.
+              $linkBytes=[System.IO.File]::ReadAllBytes($shortcut)
+              $validLink=$linkBytes.Length -ge 76 -and [BitConverter]::ToUInt32($linkBytes,0) -eq 76
+              Write-Host "Start menu link bytes: $($linkBytes.Length); valid shell link header: $validLink"
               $script:DiaryShortcut=$shortcut
-              Write-Host 'PASS installed app, manifest assets, Start menu shortcut, uninstall registration.'
+              $script:ShortcutSafe=$validLink
+              if (-not $validLink) { $script:QAIssues.Add('Start menu shortcut is not a valid .lnk header.') }
+              $rawTarget=''
+              try {
+                  $shortcutReader=New-Object -ComObject WScript.Shell
+                  $linkObject=$shortcutReader.CreateShortcut($shortcut)
+                  $rawTarget=[string]$linkObject.TargetPath
+              } catch { Write-Host 'WScript could not read the shortcut target.' }
+              if ([string]::IsNullOrWhiteSpace($rawTarget)) {
+                  try {
+                      $shell=New-Object -ComObject Shell.Application
+                      $folder=$shell.NameSpace((Split-Path -Parent $shortcut))
+                      $item=$folder.ParseName((Split-Path -Leaf $shortcut))
+                      $shellLink=$item.GetLink
+                      $rawTarget=[string]$shellLink.Path
+                  } catch { Write-Host 'Shell.Application did not expose a target path either.' }
+              }
+              Write-Host "Start menu target (COM): $rawTarget"
+              if (-not [string]::IsNullOrWhiteSpace($rawTarget)) {
+                  $canonicalTarget=Canonical-ExistingPath $rawTarget
+                  $canonicalExe=Canonical-ExistingPath $appPath
+                  if (-not [string]::Equals($canonicalTarget,$canonicalExe,[StringComparison]::OrdinalIgnoreCase) -or (Get-FileHash -LiteralPath $canonicalTarget -Algorithm SHA256).Hash.ToLowerInvariant() -ne $ExpectedExeSha256.ToLowerInvariant()) {
+                      $script:ShortcutSafe=$false
+                      $script:QAIssues.Add('Shortcut target differs from the installed verified app.')
+                  }
+              } else {
+                  Write-Host 'COM target blank; this is not a pass. Actual shortcut launch will decide.'
+              }
+              Write-Host 'PASS installed app, manifest assets, shortcut file present, uninstall registration.'
           }
           function Test-App {
               # Ensure the app cannot inherit the draft-download GitHub credential.
               Remove-Item Env:GH_TOKEN -ErrorAction SilentlyContinue
               Remove-Item Env:GITHUB_TOKEN -ErrorAction SilentlyContinue
               # First launch exactly as the normal shortcut would, without special flags.
-              Start-Process -FilePath $script:DiaryShortcut
-              Wait-For {
-                  $windows=@(Get-Process -Name Diary -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -eq 'Дневник' })
-                  if ($windows.Count -eq 1) { $script:NormalProcess=$windows[0]; return $true }
-                  return $false
-              } 60 'normal native Electron window via Start menu shortcut'
+              $script:NormalProcess=$null
+              if ($script:ShortcutSafe) {
+                  try {
+                      Start-Process -FilePath $script:DiaryShortcut
+                      Wait-For {
+                          $windows=@(Get-Process -Name Diary -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -eq 'Дневник' })
+                          if ($windows.Count -eq 1) { $script:NormalProcess=$windows[0]; return $true }
+                          return $false
+                      } 45 'normal native Electron window via Start menu shortcut'
+                      Write-Host 'PASS actual Start menu shortcut launches Diary.'
+                  } catch {
+                      $script:QAIssues.Add('Actual shortcut did not launch the Diary window.')
+                      Write-Host 'SHORTCUT FAILED: will still test the verified installed executable directly.'
+                  }
+              }
+              if (-not $script:NormalProcess) {
+                  if (@(Get-Process -Name Diary -ErrorAction SilentlyContinue).Count -ne 0) { throw 'Diary process was left without the expected visible window.' }
+                  $direct=Start-Process -FilePath $appPath -PassThru
+                  Wait-For { $direct.Refresh(); if ($direct.HasExited) { throw 'Normal app launch exited before window.' }; $direct.MainWindowHandle -ne 0 -and $direct.MainWindowTitle -eq 'Дневник' } 60 'direct native Electron main window'
+                  $script:NormalProcess=$direct
+              }
               $normal=$script:NormalProcess
               if (-not [string]::Equals((Canonical-ExistingPath $normal.Path),(Canonical-ExistingPath $appPath),[StringComparison]::OrdinalIgnoreCase)) { throw 'Shortcut launched an unexpected process.' }
               if (-not $normal.CloseMainWindow() -or -not $normal.WaitForExit(30000)) { throw 'Normal app did not close cleanly.' }
-              Write-Host 'PASS normal native launch via the installed Start menu shortcut and clean exit.'
+              Write-Host 'PASS native launch of the exact installed app and clean exit.'
               # Accessibility switch only enables the real renderer accessibility tree.
               $p=Start-Process -FilePath $appPath -ArgumentList '--force-renderer-accessibility' -PassThru
               $window=$null
@@ -247,6 +288,7 @@ jobs:
           Invoke-Wizard $uninstallPath 'uninstall'
           Wait-For { -not (Test-Path $uninstallPath) -and -not (Test-Path (Join-Path $installRoot 'app')) } 20 'uninstaller cleanup'
           if ((Test-Path $appPath) -or (Test-Path $reg) -or (Get-Content -Raw -LiteralPath $sentinel).Trim() -ne 'test fixture only') { throw 'Uninstall did not preserve data or remove program registration.' }
+          if ($script:QAIssues.Count -ne 0) { $script:QAIssues | ForEach-Object { Write-Host "QA issue: $_" }; throw "Native lifecycle completed with $($script:QAIssues.Count) shortcut issue(s)." }
           Write-Host "PASS native $Architecture install, launch, update-over and uninstall with local data preserved."
           '@
           $qaPath = Join-Path $env:RUNNER_TEMP 'diary-native-qa.ps1'
