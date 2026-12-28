@@ -6,7 +6,13 @@
 
 [Раздел Releases](https://github.com/Daveban0/diary-releases/releases)
 
-**Пока нет публичных APK.** Первая публичная сборка появится после проверки на Android. Подготовленные исходники не являются установочным файлом.
+**Доступна предварительная тестовая версия:** [Дневник 1.3.8 и Wear OS 1.0.2](https://github.com/Daveban0/diary-releases/releases/tag/v1.3.8).
+
+- [Скачать APK для телефона — 1.3.8](https://github.com/Daveban0/diary-releases/releases/download/v1.3.8/Diary-1.3.8.apk)
+- [Скачать APK для часов — Wear OS 1.0.2](https://github.com/Daveban0/diary-releases/releases/download/v1.3.8/Diary-Wear-1.0.2.apk)
+- [Контрольные суммы SHA-256](https://github.com/Daveban0/diary-releases/releases/download/v1.3.8/SHA256SUMS.txt)
+
+Это ранее выпущенные тестовые APK (debug), а не новая версия 1.3.9 и не сборка для магазина приложений. Версия 1.3.9 готовится к нативной проверке.
 
 ## Установка и обновление
 
