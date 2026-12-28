@@ -20,15 +20,15 @@ jobs:
         include:
           - arch: x64
             runner: windows-latest
-            asset: "959935384"
-            filename: Diary-0.1.0-beta.1-Windows-x64-Setup.exe
-            setup_sha: "c1da3e55f4d0e793ca7ac01ebc97fcc131ad87200a7e949538d8d3772ac63d81"
+            asset: "959993231"
+            filename: Diary-0.1.0-beta.1-Windows-x64-Setup-r2.exe
+            setup_sha: "3db05a81091e9d2ea94163fbb044c7bb26ce283db4879209b7c75615be2d8bde"
             app_exe_sha: "6c5e608d5ad6aabc47d95d1ff1769187f511c8d25a3c825ea8c06f47a2063391"
           - arch: arm64
             runner: windows-11-arm
-            asset: "959935422"
-            filename: Diary-0.1.0-beta.1-Windows-arm64-Setup.exe
-            setup_sha: "3a4e19d3f33529c2c3f61bdda9303dd274a0163df0cb4f83bfb11158688c9894"
+            asset: "959993232"
+            filename: Diary-0.1.0-beta.1-Windows-arm64-Setup-r2.exe
+            setup_sha: "a58bd5899e0e8771c439eb46066fb4697e03dbe8684b1fa86c0501611c202831"
             app_exe_sha: "6470644b196de6d93fd2e34bbad48d99cb67852eae5567d082436c624d281c9c"
     env:
       QA_ARCH: ${{ matrix.arch }}
@@ -122,20 +122,23 @@ jobs:
               Write-Host "Starting native $Mode wizard."
               $proc=Start-Process -FilePath $Path -PassThru
               $until=[DateTime]::UtcNow.AddMinutes(5)
-              $seenWindow=$false; $last=0; $step=0
+              $seenWindow=$false; $last=0; $step=0; $previousUi=''
               do {
                   $wins=@(Get-DiaryWindows)
                   if ($wins.Count) {$seenWindow=$true}
                   if ($step -lt 25 -and ([DateTime]::UtcNow.Ticks-$last) -gt [TimeSpan]::TicksPerSecond) {
                       foreach ($w in $wins) {
                           $t=@($w.FindAll([System.Windows.Automation.TreeScope]::Descendants,$textCondition)|ForEach-Object{$_.Current.Name}) -join ' '
+                          $ui=$w.Current.Name+' | '+$t
+                          if ($ui -ne $previousUi) { Write-Host "Installer UI: $($ui.Substring(0,[Math]::Min($ui.Length,300)))"; $previousUi=$ui }
+                          if ($t -match 'Эта сборка предназначена только|Установка не завершена|Не удалось переместить прежнюю версию|Не найдена метка установленной программы|Неожиданная папка удаления|не удалось зарегистрировать приложение|Некоторые файлы программы заняты|В папке программы есть неизвестные файлы') { throw "Installer reported failure ($Mode): $t" }
                           if ($Mode -eq 'upgrade' -and $t -match 'Дневник уже установлен.*Закройте') {
-                              if (Invoke-KnownButton $w '^(Да|Yes)$') {$last=[DateTime]::UtcNow.Ticks; $step++;break}
+                              if (Invoke-KnownButton $w '^&?(Да|Yes)$') {$last=[DateTime]::UtcNow.Ticks; $step++;break}
                           }
-                          if (Invoke-KnownButton $w '^(Далее(?:\s*>+)?|Next(?:\s*>+)?)$') {$last=[DateTime]::UtcNow.Ticks;$step++;break}
-                          if ($Mode -ne 'uninstall' -and (Invoke-KnownButton $w '^(Установить|Install)$')) {$last=[DateTime]::UtcNow.Ticks;$step++;break}
-                          if ($Mode -eq 'uninstall' -and (Invoke-KnownButton $w '^(Удалить|Uninstall)$')) {$last=[DateTime]::UtcNow.Ticks;$step++;break}
-                          if (Invoke-KnownButton $w '^(Готово|Завершить|Finish|Закрыть|Close)$') {$last=[DateTime]::UtcNow.Ticks;$step++;break}
+                          if (Invoke-KnownButton $w '^&?(Далее(?:\s*>+)?|Next(?:\s*>+)?)$') {$last=[DateTime]::UtcNow.Ticks;$step++;break}
+                          if ($Mode -ne 'uninstall' -and (Invoke-KnownButton $w '^&?(Установить|Install)$')) {$last=[DateTime]::UtcNow.Ticks;$step++;break}
+                          if ($Mode -eq 'uninstall' -and (Invoke-KnownButton $w '^&?(Удалить|Uninstall)$')) {$last=[DateTime]::UtcNow.Ticks;$step++;break}
+                          if (Invoke-KnownButton $w '^(Готово|Завершить|Finish|Закрыть)$') {$last=[DateTime]::UtcNow.Ticks;$step++;break}
                           if ($Mode -eq 'uninstall' -and $t -match 'Программа удалена.*данные сохранены') {
                               if (Invoke-KnownButton $w '^(OK|ОК)$') {$last=[DateTime]::UtcNow.Ticks;$step++;break}
                           }
@@ -157,6 +160,7 @@ jobs:
           function Check-Installed {
               if (-not (Test-Path -LiteralPath $appPath -PathType Leaf) -or -not (Test-Path -LiteralPath $uninstallPath -PathType Leaf) -or -not (Test-Path $reg)) { throw 'Missing installed program or uninstall registration.' }
               if ((Get-FileHash -LiteralPath $appPath -Algorithm SHA256).Hash.ToLowerInvariant() -ne $ExpectedExeSha256.ToLowerInvariant()) { throw 'Installed EXE changed.' }
+              if ((Test-Path (Join-Path $installRoot 'app.old')) -or (Test-Path (Join-Path $installRoot 'app.new'))) { throw 'Installer left stage/rollback directories on a clean runner.' }
               $meta=Get-ItemProperty -LiteralPath $reg
               if ($meta.DisplayVersion -ne '0.1.0-beta.1') { throw 'Unexpected installed version.' }
               $manifest=Get-Content -Raw -LiteralPath (Join-Path $installRoot 'app\BUILD-MANIFEST.json')|ConvertFrom-Json
@@ -169,12 +173,21 @@ jobs:
               }
               $shortcut=Join-Path ([Environment]::GetFolderPath('Programs')) 'Дневник\Дневник.lnk'
               if (-not (Test-Path -LiteralPath $shortcut)) { throw 'Missing Start menu shortcut.' }
+              $shortcutReader=New-Object -ComObject WScript.Shell
+              if ($shortcutReader.CreateShortcut($shortcut).TargetPath -ne $appPath) { throw 'Unexpected Start menu shortcut target.' }
               Write-Host 'PASS installed app, manifest assets, Start menu shortcut, uninstall registration.'
           }
           function Test-App {
               # Ensure the app cannot inherit the draft-download GitHub credential.
               Remove-Item Env:GH_TOKEN -ErrorAction SilentlyContinue
               Remove-Item Env:GITHUB_TOKEN -ErrorAction SilentlyContinue
+              # First launch exactly as the normal shortcut would, without special flags.
+              $normal=Start-Process -FilePath $appPath -PassThru
+              Wait-For { $normal.Refresh(); if ($normal.HasExited) { throw 'Normal app launch exited before window.' }; $normal.MainWindowHandle -ne 0 } 60 'normal native Electron window'
+              if ($normal.MainWindowTitle -ne 'Дневник') { throw 'Unexpected normal native window title.' }
+              if (-not $normal.CloseMainWindow() -or -not $normal.WaitForExit(30000)) { throw 'Normal app did not close cleanly.' }
+              Write-Host 'PASS normal native launch and exit, no command-line flags.'
+              # Accessibility switch only enables the real renderer accessibility tree.
               $p=Start-Process -FilePath $appPath -ArgumentList '--force-renderer-accessibility' -PassThru
               $window=$null
               Wait-For { $p.Refresh(); if ($p.HasExited) { throw 'App exited before displaying its window.' }; $p.MainWindowHandle -ne 0 } 60 'Electron main window'
@@ -208,6 +221,7 @@ jobs:
           if ((Get-Content -Raw -LiteralPath $sentinel).Trim() -ne 'test fixture only') { throw 'Upgrade removed or changed local data.' }
           Test-App
           Invoke-Wizard $uninstallPath 'uninstall'
+          Wait-For { -not (Test-Path $uninstallPath) -and -not (Test-Path (Join-Path $installRoot 'app')) } 20 'uninstaller cleanup'
           if ((Test-Path $appPath) -or (Test-Path $reg) -or (Get-Content -Raw -LiteralPath $sentinel).Trim() -ne 'test fixture only') { throw 'Uninstall did not preserve data or remove program registration.' }
           Write-Host "PASS native $Architecture install, launch, update-over and uninstall with local data preserved."
           '@
