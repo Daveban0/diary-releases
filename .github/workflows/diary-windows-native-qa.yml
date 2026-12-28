@@ -80,6 +80,17 @@ jobs:
           if ((Test-Path $installRoot) -or (Test-Path $dataRoot) -or (Test-Path $reg)) { throw 'Machine is not clean; no changes made.' }
           Add-Type -AssemblyName UIAutomationClient
           Add-Type -AssemblyName UIAutomationTypes
+          Add-Type -TypeDefinition 'using System; using System.Text; using System.Runtime.InteropServices; public static class DiaryQAPaths { [DllImport("kernel32.dll", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)] public static extern uint GetLongPathNameW(string input, StringBuilder output, uint capacity); }'
+          function Canonical-ExistingPath([string]$PathValue) {
+              $expanded=[Environment]::ExpandEnvironmentVariables($PathValue).Trim('"')
+              if ([string]::IsNullOrWhiteSpace($expanded)) { throw 'Empty shortcut target.' }
+              $resolved=(Resolve-Path -LiteralPath $expanded -ErrorAction Stop).ProviderPath
+              $buffer=[System.Text.StringBuilder]::new(32768)
+              $n=[DiaryQAPaths]::GetLongPathNameW($resolved,$buffer,[uint32]$buffer.Capacity)
+              if ($n -gt 0 -and $n -lt $buffer.Capacity) { $resolved=$buffer.ToString() }
+              if ($resolved.StartsWith('\\?\') -and $resolved.Substring(4) -match '^[A-Za-z]:') { $resolved=$resolved.Substring(4) }
+              return [System.IO.Path]::GetFullPath($resolved)
+          }
           $ct = [System.Windows.Automation.ControlType]
           $scope = [System.Windows.Automation.TreeScope]
           $ae = [System.Windows.Automation.AutomationElement]
@@ -174,7 +185,15 @@ jobs:
               $shortcut=Join-Path ([Environment]::GetFolderPath('Programs')) 'Дневник\Дневник.lnk'
               if (-not (Test-Path -LiteralPath $shortcut)) { throw 'Missing Start menu shortcut.' }
               $shortcutReader=New-Object -ComObject WScript.Shell
-              if ($shortcutReader.CreateShortcut($shortcut).TargetPath -ne $appPath) { throw 'Unexpected Start menu shortcut target.' }
+              $rawTarget=[string]$shortcutReader.CreateShortcut($shortcut).TargetPath
+              Write-Host "Start menu target (raw): $rawTarget"
+              Write-Host "Expected installed target: $appPath"
+              $canonicalTarget=Canonical-ExistingPath $rawTarget
+              $canonicalExe=Canonical-ExistingPath $appPath
+              Write-Host "Start menu target (canonical): $canonicalTarget"
+              if (-not [string]::Equals($canonicalTarget,$canonicalExe,[StringComparison]::OrdinalIgnoreCase)) { throw 'Unexpected canonical Start menu shortcut target.' }
+              if ((Get-FileHash -LiteralPath $canonicalTarget -Algorithm SHA256).Hash.ToLowerInvariant() -ne $ExpectedExeSha256.ToLowerInvariant()) { throw 'Start menu shortcut target bytes are wrong.' }
+              $script:DiaryShortcut=$shortcut
               Write-Host 'PASS installed app, manifest assets, Start menu shortcut, uninstall registration.'
           }
           function Test-App {
@@ -182,17 +201,22 @@ jobs:
               Remove-Item Env:GH_TOKEN -ErrorAction SilentlyContinue
               Remove-Item Env:GITHUB_TOKEN -ErrorAction SilentlyContinue
               # First launch exactly as the normal shortcut would, without special flags.
-              $normal=Start-Process -FilePath $appPath -PassThru
-              Wait-For { $normal.Refresh(); if ($normal.HasExited) { throw 'Normal app launch exited before window.' }; $normal.MainWindowHandle -ne 0 } 60 'normal native Electron window'
-              if ($normal.MainWindowTitle -ne 'Дневник') { throw 'Unexpected normal native window title.' }
+              Start-Process -FilePath $script:DiaryShortcut
+              Wait-For {
+                  $windows=@(Get-Process -Name Diary -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -eq 'Дневник' })
+                  if ($windows.Count -eq 1) { $script:NormalProcess=$windows[0]; return $true }
+                  return $false
+              } 60 'normal native Electron window via Start menu shortcut'
+              $normal=$script:NormalProcess
+              if (-not [string]::Equals((Canonical-ExistingPath $normal.Path),(Canonical-ExistingPath $appPath),[StringComparison]::OrdinalIgnoreCase)) { throw 'Shortcut launched an unexpected process.' }
               if (-not $normal.CloseMainWindow() -or -not $normal.WaitForExit(30000)) { throw 'Normal app did not close cleanly.' }
-              Write-Host 'PASS normal native launch and exit, no command-line flags.'
+              Write-Host 'PASS normal native launch via the installed Start menu shortcut and clean exit.'
               # Accessibility switch only enables the real renderer accessibility tree.
               $p=Start-Process -FilePath $appPath -ArgumentList '--force-renderer-accessibility' -PassThru
               $window=$null
               Wait-For { $p.Refresh(); if ($p.HasExited) { throw 'App exited before displaying its window.' }; $p.MainWindowHandle -ne 0 } 60 'Electron main window'
+              Wait-For { $p.Refresh(); $p.MainWindowTitle -eq 'Дневник' } 15 'app window title'
               $window=[System.Windows.Automation.AutomationElement]::FromHandle($p.MainWindowHandle)
-              if ($window.Current.Name -ne 'Дневник') { throw 'Unexpected native window title.' }
               Wait-For { (Invoke-KnownButton $window '^Пропустить настройку$') -or @($window.FindAll([System.Windows.Automation.TreeScope]::Descendants,$buttonCondition)|Where-Object{ $_.Current.Name -match '^Стена$' }).Count -eq 1 } 45 'onboarding or main tabs'
               $headings = [ordered]@{'Стена'='Расписание уроков';'ДЗ'='Домашка';'Рейтинг'='Рейтинг';'Оценки'='Оценки';'Учебники'='Учебники и ГДЗ';'Агенты'='Агент-помощник'}
               foreach ($tab in $headings.Keys) {
