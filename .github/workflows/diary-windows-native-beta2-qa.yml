@@ -1,0 +1,65 @@
+# LOCAL TEMPLATE ONLY. Do not copy/dispatch/publish until explicit owner approval.
+name: Native Windows beta.2 QA
+on:
+  workflow_dispatch:
+    inputs:
+      x64_sha:
+        required: true
+      arm64_sha:
+        required: true
+      x64_exe_sha:
+        required: true
+      arm64_exe_sha:
+        required: true
+      x64_prior_exe_sha:
+        required: true
+      arm64_prior_exe_sha:
+        required: true
+permissions:
+  contents: read
+jobs:
+  native:
+    if: github.repository == 'Daveban0/diary-releases'
+    name: Native Windows QA (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-2025
+          - arch: arm64
+            runner: windows-11-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - name: Checkout approved QA-only script (not private source)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify draft metadata and fetch exact beta.1 and beta.2 installers
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARCH: ${{ matrix.arch }}
+          EXPECTED_SETUP: ${{ inputs[format('{0}_sha', matrix.arch)] }}
+          EXPECTED_EXE: ${{ inputs[format('{0}_exe_sha', matrix.arch)] }}
+          EXPECTED_PRIOR_EXE: ${{ inputs[format('{0}_prior_exe_sha', matrix.arch)] }}
+        run: |
+          $ErrorActionPreference='Stop'
+          foreach($v in @($env:EXPECTED_SETUP,$env:EXPECTED_EXE,$env:EXPECTED_PRIOR_EXE)) {
+            if ($v -notmatch '^[0-9a-fA-F]{64}$') { throw 'Expected independent candidate digests required.' }
+          }
+          $tag='windows-v0.1.0-beta.2'
+          $draft=gh release view $tag --repo Daveban0/diary-releases --json isDraft,assets,tagName | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or -not $draft.isDraft -or $draft.tagName -ne $tag) { throw 'Candidate not a private draft.' }
+          $name="Diary-0.1.0-beta.2-Windows-$env:ARCH-Setup.exe"
+          $prior="Diary-0.1.0-beta.1-Windows-$env:ARCH-Setup.exe"
+          if (@($draft.assets|Where-Object {$_.name -eq $name}).Count -ne 1) {throw 'Expected exactly one candidate asset.'}
+          gh release download $tag --repo Daveban0/diary-releases --pattern $name
+          if ($LASTEXITCODE -ne 0) {throw 'Candidate download failed.'}
+          gh release download windows-v0.1.0-beta.1 --repo Daveban0/diary-releases --pattern $prior
+          if ($LASTEXITCODE -ne 0) {throw 'Previous installer download failed.'}
+          if ((Get-FileHash -LiteralPath $name -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:EXPECTED_SETUP.ToLowerInvariant()) {throw 'Exact setup digest mismatch.'}
+          Remove-Item Env:GH_TOKEN -ErrorAction SilentlyContinue
+          Remove-Item Env:GITHUB_TOKEN -ErrorAction SilentlyContinue
+          & ./qa/windows_native_qa.ps1 -Setup (Resolve-Path $name) -ExpectedSha256 $env:EXPECTED_SETUP -Architecture $env:ARCH -ExpectedExeSha256 $env:EXPECTED_EXE -PreviousSetup (Resolve-Path $prior) -PreviousExeSha256 $env:EXPECTED_PRIOR_EXE
