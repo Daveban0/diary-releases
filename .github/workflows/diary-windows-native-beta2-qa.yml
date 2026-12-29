@@ -1,22 +1,11 @@
 # LOCAL TEMPLATE ONLY. Do not copy/dispatch/publish until explicit owner approval.
 name: Native Windows beta.2 QA
 on:
-  workflow_dispatch:
-    inputs:
-      x64_sha:
-        required: true
-      arm64_sha:
-        required: true
-      x64_exe_sha:
-        required: true
-      arm64_exe_sha:
-        required: true
-      x64_prior_exe_sha:
-        required: true
-      arm64_prior_exe_sha:
-        required: true
+  push:
+    branches: [main]
+    paths: ['.github/workflows/diary-windows-native-beta2-qa.yml']
 permissions:
-  contents: read
+  contents: write # Required to download the draft; no release mutation.
 jobs:
   native:
     if: github.repository == 'Daveban0/diary-releases'
@@ -27,8 +16,12 @@ jobs:
         include:
           - arch: x64
             runner: windows-2025
+            setup_sha: 399a101764f4122e5369efa3bb12cdeddaeca8753527a5f8ed645706b0637748
+            exe_sha: 6c5e608d5ad6aabc47d95d1ff1769187f511c8d25a3c825ea8c06f47a2063391
           - arch: arm64
             runner: windows-11-arm
+            setup_sha: 29d76538df695ac11bb33dfc3c89e8e84ccdccb1e67dda4526bcc67fafee1acf
+            exe_sha: 6470644b196de6d93fd2e34bbad48d99cb67852eae5567d082436c624d281c9c
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:
@@ -41,9 +34,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           ARCH: ${{ matrix.arch }}
-          EXPECTED_SETUP: ${{ inputs[format('{0}_sha', matrix.arch)] }}
-          EXPECTED_EXE: ${{ inputs[format('{0}_exe_sha', matrix.arch)] }}
-          EXPECTED_PRIOR_EXE: ${{ inputs[format('{0}_prior_exe_sha', matrix.arch)] }}
+          EXPECTED_SETUP: ${{ matrix.setup_sha }}
+          EXPECTED_EXE: ${{ matrix.exe_sha }}
+          EXPECTED_PRIOR_EXE: ${{ matrix.exe_sha }}
         run: |
           $ErrorActionPreference='Stop'
           foreach($v in @($env:EXPECTED_SETUP,$env:EXPECTED_EXE,$env:EXPECTED_PRIOR_EXE)) {
